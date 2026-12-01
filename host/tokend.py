@@ -823,6 +823,23 @@ CSWAP = shutil.which("cswap") or os.path.join(HOME, ".local/bin/cswap")
 CLAUDE = shutil.which("claude") or os.path.join(HOME, ".local/bin/claude")
 _ACCOUNT_LINE = re.compile(r"^\s*(\d+):\s*\S+.*?\[(?P<org>[^\]]+)\](?P<active>\s*\(active\))?")
 _WEEK_LINE = re.compile(r"7d:.*\bin (?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?")
+# o horário exato do reset: com dias, o "in 5d 12h" perde os minutos e erra até 59 min, mais que a folga do org_of
+_WEEK_AT = re.compile(r"7d:.*\bresets ([A-Z][a-z]{2} \d{1,2} \d{1,2}:\d{2})")
+
+
+def week_reset_at(line, now=None):
+    """Quando a semana reseta, pelo "resets Dec 7 06:00" da linha do cswap list; None se a linha não tem."""
+    m = _WEEK_AT.search(line)
+    if not m:
+        return None
+    now = now or datetime.now()
+    try:
+        at = datetime.strptime(f"{now.year} {m[1]}", "%Y %b %d %H:%M")
+    except ValueError:
+        return None
+    if at < now - timedelta(days=1):  # dezembro olhando para janeiro
+        at = at.replace(year=now.year + 1)
+    return at.timestamp()
 _accounts = {"at": 0.0, "list": []}
 _week_reset = {}  # org -> quando a janela de 7 dias reseta: fixo por conta, diz de qual org é um % da statusline
 _action = {"state": "", "target": "", "msg": "", "at": 0.0}  # o que a placa pediu e em que pé está
@@ -846,6 +863,8 @@ def _refresh_accounts():
                 relogin = i + 1 < len(out) and "re-login needed" in out[i + 1]
                 rows.append([int(line.split(":")[0]), cut(scrub(m["org"]), 32), 1 if m["active"] else 0,
                              1 if relogin else 0])
+            elif rows and (at := week_reset_at(line)):
+                _week_reset[rows[-1][1]] = at
             elif rows and (w := _WEEK_LINE.search(line)):
                 d, h, mi = (int(x or 0) for x in w.groups())
                 _week_reset[rows[-1][1]] = time.time() + d * 86400 + h * 3600 + mi * 60
@@ -1011,7 +1030,10 @@ def run_action(cmd):
 
 
 def account_frame():
-    act = _action if time.time() - _action["at"] < 600 else {"state": "", "target": "", "msg": ""}
+    # o login e a troca em andamento ficam até acabar; o resultado, só 20 s: o aviso empurra a lista de orgs e, na
+    # AMOLED, deixava só uma org à vista
+    keep = 600 if _action["state"] in ("login", "switching") else 20
+    act = _action if time.time() - _action["at"] < keep else {"state": "", "target": "", "msg": ""}
     state = act["state"]
     # a org do Claude Code mudou depois do pedido: a troca já valeu, mesmo com o cswap add ainda rodando
     if state in ("login", "switching") and _org["changed_at"] > _action["at"]:
@@ -1062,6 +1084,7 @@ def org():
                 _org["changed_at"] = time.time()
                 _refetch.set()  # org nova: o % da anterior não vale mais, busca o desta já
                 _accounts["at"] = 0  # e a lista do cswap relê, para a org nova aparecer
+                _status.update(at=0.0, rl={}, org="")  # o % guardado era da org anterior
             _org.update(mtime=mtime, name=name)
     except (OSError, ValueError):
         pass
@@ -1111,7 +1134,9 @@ def org_of(rl):
     for name, at in _week_reset.items():
         if reset and abs(reset.timestamp() - at) < 1800:
             return name
-    return _org["name"]
+    # reset que nenhuma conta conhecida tem: com o cswap, pode ser de uma org que ainda não foi lida (e travaria o
+    # % errado na logada); sem ele, só existe a logada
+    return None if os.path.exists(CSWAP) else _org["name"]
 
 
 _ctx_size = {}  # sessão ou modelo -> tamanho da janela de contexto, como a statusline informa
@@ -1126,9 +1151,10 @@ def context_pct(sid, ctx):
 
 
 def statusline():
-    """(hora, rate_limits, org) da última escrita da statusline com o % mais novo. Com o refreshInterval, sessões
-    paradas também escrevem, repetindo o % de quando pararam: um número menor não vale, e o mesmo número de outra org
-    não troca a org da placa."""
+    """(hora, rate_limits, org) da última escrita da statusline da org logada com o % mais novo. Com o
+    refreshInterval, sessões paradas também escrevem, repetindo o % de quando pararam: um número menor não vale.
+    Depois de uma troca de org, as sessões abertas seguem gastando a anterior por um tempo: esse % vai só para a
+    lista de orgs, e a placa mostra a org logada (a que o cswap diz que está ativa)."""
     try:
         at = os.path.getmtime(STATUS)
         if (STATUS, at) != _status["seen"]:
@@ -1140,7 +1166,14 @@ def statusline():
             five, org = rl.get("five_hour") or {}, org_of(rl)
             mark = (round((five.get("resets_at") or 0) / 60), five.get("used_percentage") or 0)
             best = _newest.get(org, (0, 0))
-            if five and (mark > best or (mark == best and org == _status["org"])):
+            if org is None:  # de uma org que não dá para saber qual: não vale nem para a lista
+                pass
+            elif five and org != _org["name"]:  # sessão ainda na org de antes da troca: só a lista de orgs, não a placa
+                if mark >= best:
+                    _newest[org] = mark
+                    _per_org[org] = {"p5": five.get("used_percentage"),
+                                     "pw": (rl.get("seven_day") or {}).get("used_percentage"), "at": time.time()}
+            elif five and (mark > best or (mark == best and org == _status["org"])):
                 _newest[org] = mark
                 _status.update(at=at, rl=rl, org=org, rose=at if mark > best else _status["rose"])
     except (OSError, ValueError, AttributeError):
@@ -2619,6 +2652,11 @@ def main():
     ignored = {}  # caminho da porta -> quando tentar de novo (não respondeu como placa)
     first_fail = {}  # caminho da porta -> a primeira falha desde que plugou
     if not DEMO:
+        # as orgs do cswap antes da primeira statusline: sem o reset da semana de cada uma, o % de uma sessão ainda
+        # na org anterior não tem dono
+        if os.path.exists(CSWAP):
+            org()
+            _refresh_accounts()
         threading.Thread(target=usage_loop, daemon=True).start()
         threading.Thread(target=history_loop, daemon=True).start()
         threading.Thread(target=herdr_events, daemon=True).start()

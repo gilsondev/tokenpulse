@@ -78,6 +78,7 @@ def status(tmp_path, monkeypatch):
     monkeypatch.setattr(tokend, "_newest", {})
     monkeypatch.setitem(tokend._org, "changed_at", 0.0)
     monkeypatch.setitem(tokend._org, "name", "")
+    monkeypatch.setattr(tokend, "CSWAP", "/nao/existe/cswap")  # uma conta só, como quem não usa o cswap
     reset = time.time() + 3 * 3600
 
     def write(p5, age=0, sid="a", five=True):
@@ -146,6 +147,7 @@ def test_statusline_percent_belongs_to_the_org_with_that_weekly_reset(tmp_path, 
     monkeypatch.setattr(tokend, "_newest", {})
     monkeypatch.setattr(tokend, "_per_org", {})
     monkeypatch.setitem(tokend._org, "name", "Jus Team")
+    monkeypatch.setattr(tokend, "CSWAP", __file__)  # com o cswap: o % sem org conhecida fica de fora
     team, jus = time.time() + 6 * 86400, time.time() + 86400
     monkeypatch.setattr(tokend, "_week_reset", {"Jus Team": team, "Jus": jus})
 
@@ -155,32 +157,40 @@ def test_statusline_percent_belongs_to_the_org_with_that_weekly_reset(tmp_path, 
         os.utime(path, (time.time() - age, time.time() - age))
         return tokend.limits()
 
-    out = write(jus, 30, age=20)  # a sessão aberta segue gastando a Jus depois de logar na Jus Team
-    assert out["org"] == "Jus" and out["p5"] == 30
+    # a sessão aberta segue gastando a Jus depois de logar na Jus Team: o % vai para a lista, a placa espera a logada
+    out = write(jus, 30, age=20)
+    assert out["org"] == "Jus Team" and out["p5"] == -1 and tokend._per_org["Jus"]["p5"] == 30
     out = write(team, 2, age=10)
     assert out["org"] == "Jus Team" and out["p5"] == 2
-    assert tokend._per_org["Jus"]["p5"] == 30
+    out = write(jus, 40, age=5)  # um % maior da outra org não toma a placa
+    assert out["org"] == "Jus Team" and out["p5"] == 2 and tokend._per_org["Jus"]["p5"] == 40
+    out = write(time.time() + 3 * 86400, 99, age=1)  # reset que nenhuma org tem: não trava 99% na logada
+    assert out["p5"] == 2 and "" not in tokend._per_org
 
 
 def test_cswap_list_gives_each_org_weekly_reset(tmp_path, monkeypatch):
+    # o "in 6d 14h" perde os minutos: vale o horário do "resets", exato no minuto
+    now = datetime.now().replace(second=0, microsecond=0)
+    team, jus = now + timedelta(days=6, hours=14, minutes=35), now + timedelta(hours=8, minutes=10)
+    when = lambda d: f"{d:%b} {d.day} {d:%H:%M}"
     fake = tmp_path / "cswap"
-    fake.write_text("""#!/bin/sh
+    fake.write_text(f"""#!/bin/sh
 cat <<'OUT'
 Accounts:
   1: conta1 (x) [Jus Team] (active)
      ├ 5h:      0%   resets 20:00         in 4h 10m
-     ├ 7d:      2%   resets Nov 23 06:00  in 6d 14h
+     ├ 7d:      2%   resets {when(team)}  in 6d 14h
   2: conta2 (y) [Jus]
-     ├ 7d:     30%   resets Nov 17 00:00  in 8h 10m
+     ├ 7d:     30%   resets {when(jus)}  in 8h 10m
 OUT
 """)
     fake.chmod(0o755)
     monkeypatch.setattr(tokend, "CSWAP", str(fake))
     monkeypatch.setattr(tokend, "_week_reset", {})
     tokend._refresh_accounts()
-    assert abs(tokend._week_reset["Jus Team"] - (time.time() + 6 * 86400 + 14 * 3600)) < 5
-    assert abs(tokend._week_reset["Jus"] - (time.time() + 8 * 3600 + 10 * 60)) < 5
+    assert tokend._week_reset == {"Jus Team": team.timestamp(), "Jus": jus.timestamp()}
     assert [r[:3] for r in tokend._accounts["list"]] == [[1, "Jus Team", 1], [2, "Jus", 0]]
+    assert tokend.week_reset_at("├ 7d: 2%   resets Jan 2 06:00", datetime(2026, 12, 30)) == datetime(2027, 1, 2, 6).timestamp()
 
 
 def test_board_token_file_is_private(tmp_path, monkeypatch):
@@ -273,3 +283,13 @@ def test_update_check_reports_progress_to_the_board(monkeypatch):
     tokend._rel.update(ok=False)
     assert tokend.update_frame()["updck"] == 3
     tokend._rel_check.clear()
+
+
+def test_switch_result_leaves_the_org_list_after_20_s(monkeypatch):
+    monkeypatch.setattr(tokend, "accounts_frame", lambda: [])
+    monkeypatch.setattr(tokend, "_action", {"state": "done", "target": "Jus", "msg": "", "at": time.time() - 10})
+    assert tokend.account_frame()["act"][0] == "done"
+    tokend._action["at"] = time.time() - 30
+    assert tokend.account_frame()["act"][0] == ""
+    tokend._action.update(state="login", at=time.time() - 300)  # o login no navegador segue à vista
+    assert tokend.account_frame()["act"][0] == "login"
