@@ -293,3 +293,26 @@ def test_switch_result_leaves_the_org_list_after_20_s(monkeypatch):
     assert tokend.account_frame()["act"][0] == ""
     tokend._action.update(state="login", at=time.time() - 300)  # o login no navegador segue à vista
     assert tokend.account_frame()["act"][0] == "login"
+
+
+def test_model_limits_come_from_the_api_limits_list(monkeypatch):
+    d = {"limits": [
+        {"kind": "session", "group": "session", "percent": 36, "resets_at": "2026-12-05T00:20:00+00:00", "scope": None},
+        {"kind": "weekly_scoped", "group": "weekly", "percent": 100, "resets_at": "2026-12-07T09:00:00+00:00",
+         "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}}]}
+    models = tokend.model_limits(d)
+    assert models == [{"name": "Fable", "p": 100, "group": "weekly", "resets_at": "2026-12-07T09:00:00+00:00"}]
+    assert tokend.model_limits({}) == []  # formato novo, sem "limits": nenhum limite de modelo, sem erro
+    assert tokend.model_limits({"limits": ["x", None, {"scope": "y"}, {"scope": {"model": {"display_name": 3}}, "percent": 5}]}) == []
+    many = {"limits": [{"group": "weekly", "percent": 10, "scope": {"model": {"display_name": f"M{i}"}}} for i in range(5)]}
+    assert [m["name"] for m in tokend.model_limits(many)] == ["M0", "M1", "M2"]
+    monkeypatch.setitem(tokend._org, "name", "Jus Team")
+    monkeypatch.setattr(tokend, "_api", {"at": time.time() - 60, "org": "Jus Team", "models": models})
+    row = tokend.model_frame()["ml"][0]
+    assert row[:3] == ["Fable", 100, "semana"] and row[4] == -1
+    tokend._api["at"] = time.time() - 1200  # 20 min: a placa mostra a idade
+    assert tokend.model_frame()["ml"][0][4] == 20
+    tokend._api["at"] = time.time() - 4000  # mais de 1 h: o limite sai da tela
+    assert tokend.model_frame() == {}
+    tokend._api.update(at=time.time(), org="Jus")  # de outra org: não mostra
+    assert tokend.model_frame() == {}

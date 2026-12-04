@@ -113,23 +113,35 @@ void drawMain(bool codex = false) {
   ui.dotX = stc == GREEN ? dotX : 0;  // só o "Ao vivo" pulsa
   band.drawFastHLine(8, 42 - oy, W - 16, TRACK);
 
-  // anel da janela de 5 h
-  const int p5 = f["p5"] | -1, cx = 64, cy = 100, r = 54;
-  const float shown = codex || ui.p5 < 0 ? p5 : ui.p5;  // o anel anda até o valor novo (a animação é a do Claude)
-  const uint16_t ring = stale ? DIM : bandBlink() ? TEXT : levelColor(p5);
+  // anel da janela de 5 h, alternando com os limites de modelo (o Fable): 6 s a janela, 4 s cada modelo
+  JsonArrayConst ml = codex ? JsonArrayConst() : app::frame["ml"].as<JsonArrayConst>();
+  int slot = 0;
+  if (ml.size()) {
+    const uint32_t t = millis() % (6000 + 4000u * ml.size());
+    slot = t < 6000 ? 0 : 1 + (t - 6000) / 4000;
+  }
+  JsonArrayConst mrow = slot ? ml[slot - 1].as<JsonArrayConst>() : JsonArrayConst();
+  const int mAge = slot ? (int)(mrow[4] | -1) : -1;
+  const int p5 = slot ? (int)(mrow[1] | -1) : f["p5"] | -1, cx = 64, cy = 100, r = 54;
+  const float shown = slot || codex || ui.p5 < 0 ? p5 : ui.p5;  // o anel anda até o valor novo (a animação é a do Claude)
+  const uint16_t ring = (slot ? mAge >= 0 : stale) ? DIM : !slot && bandBlink() ? TEXT : levelColor(p5);
   band.fillArc(cx, cy - oy, r - 9, r, 0, 360, TRACK);
   if (shown >= 0.5f) band.fillArc(cx, cy - oy, r - 9, r, 270, 270 + 3.6f * min(shown, 100.f), ring);
   snprintf(buf, sizeof buf, p5 < 0 ? "--" : "%d%%", (int)lroundf(shown));
   Vlw& pf = textWidth(buf, HERO) <= 2 * (r - 9) - 12 ? HERO : NUM;  // "42%" na fonte grande não cabe no anel
   text(buf, cx, cy - (&pf == &HERO ? 18 : 12), pf, p5 < 0 ? TEXT : ring, top_center);
   const char* s5 = f["s5"] | "";
-  const char* warn = stale || p5 < 80 ? nullptr : p5 >= 100 ? "Esgotado" : p5 >= 90 ? "No limite" : "Perto do limite";
-  text(warn ? warn : *s5 ? s5 : "Sessão 5h", cx, 162, LABEL, warn ? levelColor(p5) : *s5 ? ACCENT : MUTED, top_center);
-  if (stale) {
-    snprintf(buf, sizeof buf, "Há %d min", (int)(f["age"] | 0) / 60);
-    text(buf, cx, 178, LABEL, AMBER, top_center);
+  const char* warn = slot || stale || p5 < 80 ? nullptr : p5 >= 100 ? "Esgotado" : p5 >= 90 ? "No limite" : "Perto do limite";
+  if (slot) {  // o nome do modelo em roxo, fora das cores de nível; o esgotado vai na linha do reset
+    snprintf(buf, sizeof buf, "%s · %s", (const char*)(mrow[0] | ""), (const char*)(mrow[2] | ""));
+    text(buf, cx, 162, LABEL, 0x9C7E, top_center);
+    if (mAge >= 0) snprintf(buf, sizeof buf, "Há %d min", mAge);
+    else snprintf(buf, sizeof buf, p5 >= 100 ? "Esgotado · %s" : "Reset %s", (const char*)(mrow[3] | ""));
+    text(buf, cx, 178, LABEL, mAge >= 0 ? AMBER : p5 >= 70 ? ring : MUTED, top_center);
   } else {
-    text(f["r5"] | "", cx, 178, LABEL, p5 >= 70 ? ring : MUTED, top_center);
+    text(warn ? warn : *s5 ? s5 : "Sessão 5h", cx, 162, LABEL, warn ? levelColor(p5) : *s5 ? ACCENT : MUTED, top_center);
+    if (stale) snprintf(buf, sizeof buf, "Há %d min", (int)(f["age"] | 0) / 60);
+    text(stale ? buf : f["r5"] | "", cx, 178, LABEL, stale ? AMBER : p5 >= 70 ? ring : MUTED, top_center);
   }
 
   // coluna da direita: semana, tokens do dia, ritmo

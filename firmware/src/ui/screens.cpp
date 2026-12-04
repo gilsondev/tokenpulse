@@ -196,20 +196,34 @@ void drawMain(bool live) {
   label(buf, L.sessX, L.sessY, st > 1 ? RED : st ? AMBER : DIM, L.sessDatum);
   fb().drawFastHLine(m, L.statusY + s(18), gfx::width() - 2 * m, TRACK);
 
-  const bool stale = !tall::codexMain && app::stale();  // o "atualizado há" é da API do Claude
-  const int p5 = f["p5"] | -1;
-  bool blinkOff = anim::since(anim::alertMs, 1500) < 1 && (millis() - anim::alertMs) / 250 % 2;
+  // o anel alterna entre a janela de 5 h e os limites de modelo (o Fable), como nas placas com toque
+  JsonArrayConst ml = tall::codexMain ? JsonArrayConst() : app::frame["ml"].as<JsonArrayConst>();
+  const int slot = tall::ringSlot(ml.size());
+  JsonArrayConst mrow = slot ? ml[slot - 1].as<JsonArrayConst>() : JsonArrayConst();
+  const int mAge = slot ? (int)(mrow[4] | -1) : -1;
+  const bool stale = slot ? mAge >= 0 : !tall::codexMain && app::stale();  // o "atualizado há" é da API do Claude
+  const int p5 = slot ? (int)(mrow[1] | -1) : f["p5"] | -1;
+  const float shown = slot ? p5 : anim::p5;
+  bool blinkOff = !slot && anim::since(anim::alertMs, 1500) < 1 && (millis() - anim::alertMs) / 250 % 2;
   uint16_t ringColor = stale ? DIM : blinkOff ? TEXT : levelColor(p5);
   fb().fillArc(L.ringX, L.ringY, L.ringR - s(9), L.ringR, 0, 360, TRACK);
-  if (anim::p5 >= 0.5f) fb().fillArc(L.ringX, L.ringY, L.ringR - s(9), L.ringR, 270, 270 + 3.6f * min(anim::p5, 100.f), ringColor);
-  snprintf(buf, sizeof buf, p5 < 0 ? "--" : "%d%%", (int)lroundf(anim::p5));
+  if (shown >= 0.5f) fb().fillArc(L.ringX, L.ringY, L.ringR - s(9), L.ringR, 270, 270 + 3.6f * min(shown, 100.f), ringColor);
+  snprintf(buf, sizeof buf, p5 < 0 ? "--" : "%d%%", (int)lroundf(shown));
   big(buf, L.ringX, L.ringY, stale ? DIM : p5 < 0 ? TEXT : levelColor(p5), middle_center);
   const char* s5 = f["s5"] | "";
-  const char* warn = stale || p5 < 80 ? nullptr : p5 >= 100 ? "Esgotado" : p5 >= 90 ? "No limite" : "Perto do limite";
-  label(warn ? warn : *s5 ? s5 : "Sessão 5h", L.ringX, L.ringLabelY, warn ? levelColor(p5) : *s5 ? ACCENT : MUTED, middle_center);
+  const char* warn = slot || stale || p5 < 80 ? nullptr : p5 >= 100 ? "Esgotado" : p5 >= 90 ? "No limite" : "Perto do limite";
+  if (slot) {  // o nome do modelo em roxo, fora das cores de nível; o esgotado vai na linha do reset
+    snprintf(buf, sizeof buf, "%s · %s", (const char*)(mrow[0] | ""), (const char*)(mrow[2] | ""));
+    label(buf, L.ringX, L.ringLabelY, 0x9C7E, middle_center);
+  } else {
+    label(warn ? warn : *s5 ? s5 : "Sessão 5h", L.ringX, L.ringLabelY, warn ? levelColor(p5) : *s5 ? ACCENT : MUTED, middle_center);
+  }
   if (stale) {
-    snprintf(buf, sizeof buf, "Atualizado há %d min", app::dataAge() / 60);
+    snprintf(buf, sizeof buf, "Atualizado há %d min", slot ? mAge : app::dataAge() / 60);
     label(buf, L.ringX, L.resetY, AMBER, middle_center);
+  } else if (slot) {
+    snprintf(buf, sizeof buf, p5 >= 100 ? "Esgotado · %s" : "Reset %s", (const char*)(mrow[3] | ""));
+    label(buf, L.ringX, L.resetY, p5 >= 70 ? levelColor(p5) : MUTED, middle_center);
   } else {
     label(f["r5"] | "", L.ringX, L.resetY, p5 >= 70 ? levelColor(p5) : MUTED, middle_center);
   }

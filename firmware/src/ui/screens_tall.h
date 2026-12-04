@@ -30,6 +30,7 @@ void drawMcAlert(uint32_t ageMs);
 void drawMcAsk();                // primeiro uso com o Multica no Mac ("mask"): mostrar ou não
 int mcAskTap(int x, int y);      // 1 mostrar, 2 agora não, 0 nada
 void drawLocked();
+int ringSlot(int models);  // a home alterna o anel: 0 a janela de 5 h, k o limite de modelo ml[k - 1]
 void drawCharging(const board::PowerState& ps);  // ligada só pela USB: a carga, até apertarem o PWR               // ação recusada com o Mac bloqueado: o mascote diz que não
 void drawLoginAsk();             // o Claude Code sem login ("lask"): como logar, ou pular
 bool loginSkipAt(int x, int y);  // o toque caiu em "Pular"

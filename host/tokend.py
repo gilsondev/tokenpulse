@@ -1096,7 +1096,7 @@ def org():
 # direto à Anthropic, com o token OAuth que o Claude Code guarda no Keychain (no Linux, no
 # ~/.claude/.credentials.json). Esse endpoint é o mesmo que o Claude Code usa, mas não é documentado.
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-_api = {"five": None, "week": None, "at": 0.0, "err": "", "org": ""}
+_api = {"five": None, "week": None, "at": 0.0, "err": "", "org": "", "models": []}
 _per_org = {}  # org -> último % visto quando ela estava logada: {"p5", "pw", "at"}
 
 
@@ -1112,10 +1112,42 @@ def fetch_usage():
         "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20", "User-Agent": "esp-ia-tokens/1.0"})
     with urllib.request.urlopen(req, timeout=10) as r:
         d = json.load(r)
-    return d["five_hour"], d["seven_day"]
+    return d["five_hour"], d["seven_day"], model_limits(d)
+
+
+def model_limits(d):
+    """Limites de um modelo só (o Fable, hoje): a lista "limits" da API diz o nome no escopo. Só a API tem esse
+    dado; a statusline traz apenas a janela de 5 h e a semana."""
+    out = []
+    limits = d.get("limits")
+    for lim in limits if isinstance(limits, list) else []:
+        # a API não é documentada: um item em formato novo é pulado, sem derrubar o % de 5 h e da semana
+        scope = lim.get("scope") if isinstance(lim, dict) else None
+        model = scope.get("model") if isinstance(scope, dict) else None
+        name = model.get("display_name") if isinstance(model, dict) else None
+        if isinstance(name, str) and name and isinstance(lim.get("percent"), (int, float)):
+            out.append({"name": name, "p": lim["percent"], "group": str(lim.get("group") or ""),
+                        "resets_at": lim.get("resets_at")})
+    return out[:3]  # a home mostra um por vez: com mais de 3, a volta ficaria longa demais
+
+
+def model_frame():
+    """"ml": [nome, %, janela, reset, minutos de idade (-1: recente)] de cada limite de modelo da org logada.
+    A API anda mais devagar que a statusline: passou de 15 min a placa mostra a idade, e de 1 h o limite some."""
+    age = time.time() - _api["at"]
+    if not _api.get("models") or _api["org"] not in ("", _org["name"]) or age > 3600:
+        return {}
+    rows = []
+    for m in _api["models"]:
+        r, weekly = parse_reset(m["resets_at"]), m["group"] == "weekly"
+        reset = (f"{WEEKDAYS[r.weekday()]} {r.hour}h" if weekly else clock(r)) if r else ""
+        rows.append([cut(m["name"], 16), max(0, min(100, round(m["p"]))), "semana" if weekly else "5h", reset,
+                     int(age // 60) if age > 900 else -1])
+    return {"ml": rows}
 
 
 USAGE_EVERY = 120  # o % muda devagar; 60 s já levou a 429
+MODEL_EVERY = 300  # s: o limite de modelo só vem da API, que entra pelo menos nesse ritmo mesmo com a statusline viva
 USAGE_MAX_WAIT = 1800
 STATUS_FRESH = 600  # s: statusline mais nova que isso vale sozinha, sem chamar a API
 STALL = 180        # s: tokens chegando e o % da statusline parado há isso: um subagente gasta sem a sessão saber
@@ -1203,7 +1235,8 @@ def usage_loop():
     wait, next_at = USAGE_EVERY, 0.0
     try:
         cached = json.load(open(USAGE_CACHE))
-        _api.update(five=cached["five"], week=cached["week"], at=cached["at"], org=cached.get("org", ""))
+        _api.update(five=cached["five"], week=cached["week"], at=cached["at"], org=cached.get("org", ""),
+                    models=cached.get("models", []))
         _per_org.update(cached.get("orgs", {}))
         wait, next_at = cached.get("wait", USAGE_EVERY), cached.get("next_at", 0.0)
     except (OSError, ValueError, KeyError):
@@ -1216,17 +1249,18 @@ def usage_loop():
         _refetch.clear()
         _, rl, status_org = statusline()
         behind = stalled() or api_ahead(rl, status_org)  # a API sabe de gasto que a statusline não viu: segue nela
-        if status_fresh() and not (behind and time.time() - _api["at"] >= STALL_EVERY):
+        since = time.time() - _api["at"]
+        if status_fresh() and not (behind and since >= STALL_EVERY) and since < MODEL_EVERY:
             next_at = time.time() + USAGE_EVERY  # a statusline está valendo: a API fica para quando ela parar
             continue
         try:
             name = read_org()
-            five, week = fetch_usage()
+            five, week, models = fetch_usage()
             if read_org() != name:  # trocou de org no meio da busca: o % pode ser de qualquer uma
                 raise ValueError("org trocou durante a busca")
             if not isinstance(five, dict) or not isinstance(week, dict):
                 raise ValueError("resposta sem five_hour/seven_day")
-            _api.update(five=five, week=week, at=time.time(), err="", org=name)
+            _api.update(five=five, week=week, at=time.time(), err="", org=name, models=models)
             _per_org[name] = {"p5": five.get("utilization"), "pw": week.get("utilization"), "at": time.time()}
             if reset := parse_reset(week.get("resets_at")):
                 _week_reset[name] = reset.timestamp()
@@ -1244,6 +1278,7 @@ def usage_loop():
         try:
             with open(USAGE_CACHE + ".tmp", "w") as f:
                 json.dump({"five": _api["five"], "week": _api["week"], "at": _api["at"], "org": _api["org"],
+                           "models": _api.get("models", []),
                            "wait": wait, "next_at": next_at, "orgs": _per_org}, f)
             os.replace(USAGE_CACHE + ".tmp", USAGE_CACHE)  # atômico: um bootout no meio não trunca o cache
         except OSError:
@@ -2247,6 +2282,7 @@ def demo_frame():
                  "rows": sessions},
         "hist": hist,
         "p5": DEMO_P5, "st": DEMO_ST, "r5": "Reset às 17h", "pw": 38, "rw": "seg 6h", "wf": 49, "age": 30,
+        "ml": [["Fable", 100, "semana", "seg 6h", -1]],
         "clk": now.strftime("%H:%M"), "t": local_time(), "org": "Acme Labs", "dark": dark_mode(),
         "accts": [[1, "Acme Labs", 1, 0, DEMO_P5, 38, 0], [2, "Side Project", 0, 0, 7, 12, 180]], "act": ["", "", ""],
     }
@@ -2436,7 +2472,7 @@ def serve(board, frame):
 # Placas pelo WiFi (o SmallTV-Ultra, que só tem USB de energia). Elas se anunciam por mDNS como
 # _tokenpulse._tcp e recebem um frame enxuto por HTTP, com só o que a tela principal delas mostra.
 NET_KEYS = ("p5", "r5", "pw", "rw", "tot", "rate", "sp", "m", "org", "clk", "dark", "age", "mods", "projs", "hist", "accts", "cx",
-            "prov", "cxok", "st", "pask", "cxo", "mc", "mcs", "mca", "upd", "mask", "lask", "lock")
+            "prov", "cxok", "st", "pask", "cxo", "mc", "mcs", "mca", "upd", "mask", "lask", "lock", "ml")
 # o codinome de cada placa (uma árvore que lembra ela), o mesmo do firmware; nos logs no lugar do modelo
 NICKS = {"smalltv-ultra": "Caixeta", "waveshare-amoled-216": "Jabuticaba", "guition-jc3248w535": "Sumaúma",
          "cyd-2432s028r": "Ipê", "waveshare-s3-lcd-147b": "Açaí"}
@@ -2686,7 +2722,7 @@ def main():
                      | ({"lock": 1} if locked() else {}))
             if cx or os.path.exists(PROVIDERS):  # depois de escolhido, o ajuste continua nos ajustes da placa
                 frame = with_codex(frame, cx, usage.events, codex, usage.recent)
-            frame |= multica_frame() | update_frame() | login_frame()
+            frame |= multica_frame() | update_frame() | login_frame() | model_frame()
         _latest["frame"] = frame
         if "--once" in sys.argv:
             print(json.dumps(frame, ensure_ascii=False))

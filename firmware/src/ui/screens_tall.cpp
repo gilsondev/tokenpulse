@@ -365,11 +365,47 @@ String fmtTokens(uint32_t v) {
 // Botão "esgotado · trocar para…": onde foi desenhado por último, para o toque achar o mesmo lugar.
 int sugX = 0, sugY = 0, sugW = 0, sugH = 0;
 
+// Limites de um modelo só (o Fable, hoje): a home alterna o anel entre a janela de 5 h (6 s) e cada um deles (4 s).
+// O slot 0 é a janela de 5 h; o k é o limite ml[k - 1].
+int ringSlot(int models) {
+  if (!models) return 0;
+  const uint32_t t = millis() % (6000 + 4000u * models);
+  return t < 6000 ? 0 : 1 + (t - 6000) / 4000;
+}
+// a etiqueta do modelo: em roxo, fora das cores de nível, com uma estrela de 4 pontas antes do nome
+void modelChip(const char* nameIn, int cx, int cy, gfx::Font f, uint16_t bg, int maxW) {
+  const uint16_t violet = 0x9C7E, fill = blend(bg, violet, 0.24f), fg = blend(violet, TEXT, 0.35f);
+  const int th = gfx::lineHeight(f), s = max(3, th / 4), pad = 2 * s + u(26);
+  const String name = fit(nameIn, f, maxW - pad);  // nome de modelo novo e comprido: cabe na coluna
+  const int w = gfx::textWidth(name.c_str(), f) + pad, h = th + u(6);
+  const int x0 = cx - w / 2, sx = x0 + u(11) + s;
+  fb().fillSmoothRoundRect(x0, cy - h / 2, w, h, h / 2, fill);
+  const int k = max(1, s * 3 / 10);  // estrela de 4 pontas: um triângulo fino do centro até cada ponta
+  fb().fillTriangle(sx, cy - s - 1, sx - k, cy, sx + k, cy, fg);
+  fb().fillTriangle(sx, cy + s + 1, sx - k, cy, sx + k, cy, fg);
+  fb().fillTriangle(sx - s - 1, cy, sx, cy - k, sx, cy + k, fg);
+  fb().fillTriangle(sx + s + 1, cy, sx, cy - k, sx, cy + k, fg);
+  text(name.c_str(), sx + s + u(6), cy, f, fg, middle_left, fill);
+}
+void slotDots(int cx, int cy, int n, int on) {
+  const int d = max(2, u(3)), gap = 4 * d;
+  for (int i = 0; i < n; i++) fb().fillSmoothCircle(cx + (2 * i - (n - 1)) * gap / 2, cy, d, i == on ? TEXT : TRACK);
+}
+
 void drawMain(bool live, int page) {
   // a do Codex é esta mesma tela lendo o bloco "cx": sem troca de org e sem o "atualizado há" da API do Claude
   JsonVariantConst f = codexMain ? app::frame["cx"].as<JsonVariantConst>() : app::frame.as<JsonVariantConst>();
-  const bool apiStale = !codexMain && app::stale(), stale = apiStale || !live, land = L();
-  const int p5 = f["p5"] | -1, pw = f["pw"] | -1;
+  bool apiStale = !codexMain && app::stale();
+  const bool land = L();
+  const int pw = f["pw"] | -1;
+  JsonArrayConst ml = codexMain ? JsonArrayConst() : app::frame["ml"].as<JsonArrayConst>();
+  const int slot = ringSlot(ml.size());
+  JsonArrayConst mrow = slot ? ml[slot - 1].as<JsonArrayConst>() : JsonArrayConst();
+  const int mAge = slot ? (int)(mrow[4] | -1) : -1;
+  if (slot) apiStale = mAge >= 0;  // o limite do modelo vem da API, que anda mais devagar: velho a partir de 15 min
+  const bool stale = apiStale || !live;
+  // no slot de um modelo o anel, o número e as cores passam a ser dele; a idade dele vale como a do 5 h
+  const int p5 = slot ? (int)(mrow[1] | -1) : f["p5"] | -1;
   char buf[48];
   gfx::clear();
   if (codexMain) {
@@ -406,7 +442,11 @@ void drawMain(bool live, int page) {
   const float fade = anim::since(anim::alertMs, 400);  // mudou de faixa: a cor anterior vira a nova
   uint16_t lc = stale ? DIM : fade < 1 ? blend(anim::alertFrom, levelColor(p5), fade) : levelColor(p5);
   static gfx::RegionCache ringCache;
-  const float frac = min(anim::p5, 100.f) / 100;
+  // o anel vai do 5 h ao modelo e volta numa rampa curta, em vez de pular
+  static float ringP = 0;
+  const float target = slot ? max(p5, 0) : anim::p5;
+  ringP = fabsf(target - ringP) < 0.3f ? target : ringP + (target - ringP) * 0.25f;
+  const float frac = min(ringP, 100.f) / 100;
   const uint32_t ringKey = gfx::hashOf({(uint32_t)lroundf(frac * 2000), lc, TRACK, BG});
   if (!ringCache.restore(ringKey, cx - r - 2, cy - r - 2, 2 * r + 5, 2 * r + 5)) {
     gfx::ring(cx, cy, r, thick, frac, lc, TRACK);
@@ -414,7 +454,7 @@ void drawMain(bool live, int page) {
   }
   if (!stale) gfx::ringHalo(cx, cy, r, thick, frac, lc, anim::halo());
   // com 0% ou "--" o daemon manda s5 ("janela nova · 17h"): sem ele, o 0% do começo da janela parece erro
-  const char* s5 = f["s5"] | "";
+  const char* s5 = slot ? "" : f["s5"] | "";
   // texto dentro do anel: no máximo a corda do furo (raio r - 15) na borda do texto mais longe do centro
   auto inner = [&](int dy) { return (int)(2 * sqrtf(max(0.f, (float)(r - thick - 2) * (r - thick - 2) - dy * dy))); };
   // se não couber, desce para a fonte menor; cortar com reticência só como último recurso
@@ -423,37 +463,57 @@ void drawMain(bool live, int page) {
     if (f != gfx::SMALL && gfx::textWidth(t, f) > maxW) f = gfx::SMALL;
     text(fit(t, f, maxW).c_str(), cx, cy + dy, f, c, middle_center);
   };
-  const char* warn = stale || p5 < 80 ? nullptr : p5 >= 100 ? "Esgotado" : p5 >= 90 ? "No limite" : "Perto do limite";
-  const char* other = !stale && !codexMain && p5 >= 100 ? suggestedOrg() : nullptr;
-  if (apiStale) snprintf(buf, sizeof buf, "Atualizado há %d min", app::dataAge() / 60);
-  else strlcpy(buf, f["r5"] | "", sizeof buf);
+  // no modelo, o aviso de limite vai na linha do reset ("Esgotado · reset seg 6h"): no lugar do rótulo, ele
+  // esconderia de quem é o número
+  const char* warn = (slot && !side) || stale || p5 < 80 ? nullptr : p5 >= 100 ? "Esgotado" : p5 >= 90 ? "No limite" : "Perto do limite";
+  const char* other = !slot && !stale && !codexMain && p5 >= 100 ? suggestedOrg() : nullptr;
+  auto resetLine = [&](char* out, size_t n) {
+    if (slot && mAge >= 0) snprintf(out, n, "Atualizado há %d min", mAge);
+    else if (slot) snprintf(out, n, !side && p5 >= 100 ? "Esgotado · %s" : "Reset %s", (const char*)(mrow[3] | ""));
+    else if (apiStale) snprintf(out, n, "Atualizado há %d min", app::dataAge() / 60);
+    else strlcpy(out, f["r5"] | "", n);
+  };
+  resetLine(buf, sizeof buf);
+  const uint16_t resetC = apiStale ? AMBER : slot && !side && p5 >= 100 ? levelColor(p5) : 0;
   sugW = 0;
   if (side) {  // coluna à direita: janela, reset e o aviso, centrados na altura do anel, um nível maiores que no anel
-    const char* win = *s5 ? s5 : "Sessão 5h";
+    const char* win = slot ? (const char*)(mrow[2] | "") : *s5 ? s5 : "Sessão 5h";
     auto big = [&](const char* t, gfx::Font f, gfx::Font smaller) { return gfx::textWidth(t, f) <= rw ? f : smaller; };
     const gfx::Font WF = big(win, gfx::LABEL, gfx::SMALL), RF = big(buf, gfx::TITLE, gfx::LABEL);
     const gfx::Font AF = warn ? big(warn, gfx::LABEL, gfx::SMALL) : gfx::SMALL;
-    const int h = gfx::lineHeight(WF) + u(4) + gfx::lineHeight(RF) + (warn ? u(10) + gfx::lineHeight(AF) : 0);
+    const int chipH = slot ? gfx::lineHeight(gfx::LABEL) + u(6) + u(8) : 0, dotsH = ml.size() ? u(18) : 0;
+    const int h = chipH + gfx::lineHeight(WF) + u(4) + gfx::lineHeight(RF) + (warn ? u(10) + gfx::lineHeight(AF) : 0) + dotsH;
     int y = cy - h / 2 - (other ? u(20) : 0);
+    if (slot) {  // a etiqueta do modelo em cima, alinhada à esquerda da coluna
+      const int cw0 = min(rw, gfx::textWidth(mrow[0] | "", gfx::LABEL) + 2 * max(3, gfx::lineHeight(gfx::LABEL) / 4) + u(26));
+      modelChip(mrow[0] | "", rx + cw0 / 2, y + (gfx::lineHeight(gfx::LABEL) + u(6)) / 2, gfx::LABEL, BG, rw);
+      y += chipH;
+    }
     text(fit(win, WF, rw).c_str(), rx, y, WF, *s5 ? ACCENT : DIM);
     y += gfx::lineHeight(WF) + u(4);
-    text(fit(buf, RF, rw).c_str(), rx, y, RF, apiStale ? AMBER : TEXT);
+    text(fit(buf, RF, rw).c_str(), rx, y, RF, resetC ? resetC : TEXT);
     y += gfx::lineHeight(RF) + u(10);
+    if (ml.size()) slotDots(rx + 4 * max(2, u(3)) * (int)ml.size() / 2 + max(2, u(3)), y + u(6) + (warn ? gfx::lineHeight(AF) + u(10) : 0), ml.size() + 1, slot);
     if (warn) text(warn, rx, y, AF, levelColor(p5)), y += gfx::lineHeight(AF) + u(10);
     if (other) sugY = y, sugH = max(u(30), gfx::lineHeight(gfx::SMALL) + 8);
     if (p5 < 0) strcpy(buf, "--");
-    else snprintf(buf, sizeof buf, "%d%%", (int)lroundf(anim::p5));
+    else snprintf(buf, sizeof buf, "%d%%", slot ? p5 : (int)lroundf(anim::p5));
     heroNumber(buf, cx, cy, stale ? DIM : p5 < 0 ? TEXT : lc, inner(gfx::lineHeight(gfx::HERO) * 7 / 20));
   } else {
     // sem espaço sob o anel (deitada, AMOLED): o aviso de limite ocupa a linha de cima, dentro dele
-    if (warnInside && warn) ringText(warn, u(-46), gfx::SMALL, levelColor(p5));
+    // no modelo, uma coluna centrada no furo: etiqueta, janela, número, reset e os pontos, com o mesmo respiro
+    const int shift = slot ? u(10) : 0;
+    if (slot) {
+      modelChip(mrow[0] | "", cx, cy - u(66), gfx::SMALL, BG, inner(u(66)));
+      ringText(mrow[2] | "", u(-40), gfx::SMALL, DIM);
+    } else if (warnInside && warn) ringText(warn, u(-46), gfx::SMALL, levelColor(p5));
     else ringText(*s5 ? s5 : "Sessão 5h", u(-46), gfx::SMALL, *s5 ? ACCENT : DIM);
     if (p5 < 0) strcpy(buf, "--");
-    else snprintf(buf, sizeof buf, "%d%%", (int)lroundf(anim::p5));
-    heroNumber(buf, cx, cy, stale ? DIM : p5 < 0 ? TEXT : lc);  // o número na cor da faixa, como o anel
-    if (apiStale) snprintf(buf, sizeof buf, "Atualizado há %d min", app::dataAge() / 60);
-    else strlcpy(buf, f["r5"] | "", sizeof buf);
-    ringText(buf, u(44), gfx::LABEL, apiStale ? AMBER : MUTED);
+    else snprintf(buf, sizeof buf, "%d%%", slot ? p5 : (int)lroundf(anim::p5));
+    heroNumber(buf, cx, cy + shift, stale ? DIM : p5 < 0 ? TEXT : lc);  // o número na cor da faixa, como o anel
+    resetLine(buf, sizeof buf);
+    ringText(buf, u(44) + shift, slot ? gfx::SMALL : gfx::LABEL, resetC ? resetC : MUTED);
+    if (ml.size()) slotDots(cx, cy + u(66) + shift / 2, ml.size() + 1, slot);
     if (!land && other) {  // janela esgotada e há outra org salva: oferece a troca
       sugY = cy + r + u(2), sugH = max(u(26), gfx::lineHeight(gfx::SMALL) + 6);
     } else if (!warnInside && warn) {
