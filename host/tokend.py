@@ -540,9 +540,13 @@ def herdr_events():
 
 def herdr_agents():
     """Painéis do herdr com Claude, por sessionId: estado (working/blocked/done/idle), nome da aba, título,
-    pasta e workspace. Relido a cada 3 s (~70 ms); sem herdr instalado ou rodando, fica vazio e vale só o .jsonl."""
-    if time.time() - _herdr["at"] < 3:
+    pasta e workspace. Os eventos do herdr derrubam o cache quando algo muda; sem eles, relido a cada 5 s. Numa
+    rajada de eventos, no máximo uma leitura por segundo: são 3 comandos externos, e cada um duplica o daemon.
+    Sem herdr instalado ou rodando, fica vazio e vale só o .jsonl."""
+    now = time.time()
+    if now - _herdr["at"] < 5 or now - _herdr.get("ran", 0) < 1:
         return _herdr["agents"]
+    _herdr["ran"] = now
     agents, labels = {}, {}
     try:
         r = subprocess.run([HERDR, "workspace", "list"], capture_output=True, text=True, timeout=3)
@@ -914,8 +918,9 @@ _front = {"at": 0.0, "path": "", "term_at": 0.0, "term": None}
 
 
 def frontmost_app():
-    """Caminho do .app em primeiro plano no Mac (lsappinfo, ~15 ms, sem permissão de acessibilidade)."""
-    if time.time() - _front["at"] > 1:
+    """Caminho do .app em primeiro plano no Mac (lsappinfo, ~15 ms, sem permissão de acessibilidade). A cada 3 s:
+    são dois comandos externos, e cada um duplica o daemon."""
+    if time.time() - _front["at"] > 3:
         try:
             asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True, timeout=2).stdout.strip()
             out = subprocess.run(["lsappinfo", "info", "-only", "bundlepath", asn], capture_output=True, text=True,
@@ -952,13 +957,51 @@ def focus_session(sid8):
 LOCKED_ACTIONS = {"switch", "login", "update", "mcopen", "prov", "mc", "mcws", "lskip", "wifi"}
 
 
-def locked():
-    """A tela do Mac está bloqueada: o macOS só publica a chave no ioreg enquanto bloqueia (~10 ms)."""
-    try:
-        out = subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True, timeout=2).stdout
-    except (OSError, subprocess.TimeoutExpired):
+_cg = {}  # CoreGraphics e CoreFoundation pelo ctypes, carregados no primeiro uso
+
+
+def _cg_locked():
+    """A chave CGSSessionScreenIsLocked da sessão, lida no próprio processo (~0,1 ms). Cada comando externo
+    duplica o daemon (fork), e o ioreg a cada frame aparecia no Monitor de Atividade como vários python3.13."""
+    import ctypes
+    if not _cg:
+        cg = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        _cg.update(cg=cg, cf=cf, key=cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", 0x08000100))
+    cg, cf = _cg["cg"], _cg["cf"]
+    d = cg.CGSessionCopyCurrentDictionary()
+    if not d:
         return False
-    return '"CGSSessionScreenIsLocked"=Yes' in out
+    v = cf.CFDictionaryGetValue(d, _cg["key"])
+    out = bool(v) and cf.CFBooleanGetValue(v)
+    cf.CFRelease(d)
+    return out
+
+
+def locked():
+    """A tela do Mac está bloqueada: o macOS só publica a chave enquanto bloqueia. Sem o CoreGraphics (Linux ou
+    erro), pelo ioreg, no máximo uma vez a cada 2 s."""
+    if MAC and _cg.get("ok", True):
+        try:
+            return _cg_locked()
+        except (OSError, AttributeError):
+            _cg["ok"] = False
+    if time.time() - _cg.get("io_at", 0) >= 2:
+        try:
+            out = subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True, timeout=2).stdout
+            _cg.update(io=('"CGSSessionScreenIsLocked"=Yes' in out))
+        except (OSError, subprocess.TimeoutExpired):
+            _cg.update(io=False)
+        _cg["io_at"] = time.time()
+    return _cg.get("io", False)
 
 
 def run_action(cmd):
@@ -1709,7 +1752,15 @@ BLE_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # o daemon escreve aqui
 BLE_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # a placa avisa por aqui (ACTION ...)
 
 
-_ble_frame = {"line": b""}  # no processo do Bluetooth: o último frame que o daemon mandou
+_ble_frame = {"line": b"", "states": None, "urgent": False}  # no processo do Bluetooth: o último frame do daemon
+
+
+def session_states(line):
+    """O estado de cada sessão no frame: quando ele muda (aprovou no terminal), o Bluetooth manda na hora."""
+    try:
+        return [r[2] for r in json.loads(line).get("sess", {}).get("rows", [])]
+    except (ValueError, TypeError, AttributeError, IndexError, KeyError):
+        return None
 
 
 async def ble_main():
@@ -1757,10 +1808,15 @@ async def ble_main():
                 chunk = max(20, client.mtu_size - 3)
                 client_mtu[0] = client.mtu_size
                 while client.is_connected and name not in usb:
-                    line = _ble_frame["line"]
+                    line, _ble_frame["urgent"] = _ble_frame["line"], False
                     for i in range(0, len(line), chunk):
                         await client.write_gatt_char(BLE_RX, line[i:i + chunk], response=False)
-                    await asyncio.sleep(3)  # pelo ar a cada 3 s: a placa no Bluetooth quase sempre está na bateria
+                    # pelo ar a cada 3 s, porque a placa no Bluetooth quase sempre está na bateria; uma sessão que
+                    # mudou de estado (aprovou no terminal) sai na hora, sem esperar a volta
+                    for _ in range(30):
+                        if _ble_frame["urgent"]:
+                            break
+                        await asyncio.sleep(0.1)
                     usb = set() if os.environ.get("TOKENPULSE_BLE_TEST") else _usb_ble
                 print(f"log [{name}] " + ("voltou para a USB" if name in usb else "bluetooth desconectado"), flush=True)
         except Exception as e:
@@ -1777,6 +1833,10 @@ def ble_worker():
             kind, _, rest = raw.rstrip("\n").partition(" ")
             if kind == "frame":
                 _ble_frame["line"] = (rest + "\n").encode()
+                states = session_states(rest)
+                if states != _ble_frame["states"]:
+                    _ble_frame["urgent"] = _ble_frame["states"] is not None
+                    _ble_frame["states"] = states
             elif kind == "usb":
                 _usb_ble = set(rest.split("\t")) if rest else set()  # tab: o nome tem espaços
         os._exit(0)  # o daemon fechou o pipe: acabou

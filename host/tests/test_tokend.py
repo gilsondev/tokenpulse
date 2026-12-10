@@ -249,15 +249,17 @@ def test_no_account_switch_without_cswap(monkeypatch, tmp_path):
 
 
 def test_locked_mac_refuses_actions_but_focus(monkeypatch, tmp_path):
-    ioreg = {"out": '| {"IOConsoleUsers" = ({"CGSSessionScreenIsLocked"=Yes,"kCGSSessionOnConsoleKey"=Yes})}'}
-    monkeypatch.setattr(tokend.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": ioreg["out"]})())
+    state = {"locked": True}
+    monkeypatch.setattr(tokend, "MAC", True)
+    monkeypatch.setattr(tokend, "_cg", {"ok": True})
+    monkeypatch.setattr(tokend, "_cg_locked", lambda: state["locked"])
     monkeypatch.setattr(tokend, "PROVIDERS", str(tmp_path / "prov"))
     focused = []
     monkeypatch.setattr(tokend, "focus_session", focused.append)
     tokend.run_action("prov codex")
     tokend.run_action("focus 1a2b3c4d")
     assert not (tmp_path / "prov").exists() and focused == ["1a2b3c4d"]
-    ioreg["out"] = '| {"IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=Yes})}'
+    state["locked"] = False
     tokend.run_action("prov codex")
     assert (tmp_path / "prov").read_text() == "codex"
 
@@ -316,3 +318,10 @@ def test_model_limits_come_from_the_api_limits_list(monkeypatch):
     assert tokend.model_frame() == {}
     tokend._api.update(at=time.time(), org="Jus")  # de outra org: não mostra
     assert tokend.model_frame() == {}
+
+
+def test_ble_sends_at_once_when_a_session_changes_state():
+    rows = lambda *st: json.dumps({"sess": {"rows": [["s", "CLI", s] for s in st]}})
+    assert tokend.session_states(rows("block", "idle")) == ["block", "idle"]
+    assert tokend.session_states("{not json") is None
+    assert tokend.session_states(rows("work", "idle")) != tokend.session_states(rows("block", "idle"))
